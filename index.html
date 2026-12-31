@@ -167,9 +167,18 @@
     const DEFAULT_EXPENSE_CATS = ['식비', '식자재', '간식', '카페', '교통', '생활', '쇼핑', '의료', '구독', '담배', '기타'];
     const DEFAULT_INCOME_CATS = ['급여', '부업', '용돈', '환급', '기타'];
 
-    const nowISO = () => new Date().toISOString().slice(0, 10);
-    const nowTime = () => new Date().toTimeString().slice(0, 5);
-    const currentMonth = () => new Date().toISOString().slice(0, 7);
+    function localDateParts(d = new Date()) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return { y, m, day, hh, mm };
+}
+const nowISO = () => { const p = localDateParts(); return `${p.y}-${p.m}-${p.day}`; };
+const nowTime = () => { const p = localDateParts(); return `${p.hh}:${p.mm}`; };
+const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`; };
+
     const uid = () => 'id_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
     const fmt = (n) => Number(n || 0).toLocaleString('ko-KR');
 
