@@ -162,7 +162,7 @@
   <script>
     const STORAGE_KEY = 'local_ledger_v1';
     const SNAP_KEY = 'local_ledger_snapshots_v1';
-    const SCHEMA_VERSION = 9;
+    const SCHEMA_VERSION = 10;
     const CARD_COMPANIES = ['현대카드', '신한카드', '삼성카드', 'KB국민카드', '롯데카드', '하나카드', '우리카드', 'BC카드'];
     const DEFAULT_EXPENSE_CATS = ['식비', '식자재', '간식', '카페', '교통', '생활', '쇼핑', '의료', '구독', '담배', '기타'];
     const DEFAULT_INCOME_CATS = ['급여', '부업', '용돈', '환급', '기타'];
@@ -196,6 +196,7 @@
         cards: CARD_COMPANIES.slice(0, 3).map((name, i) => ({
           id: 'card_' + i, name, payDay: 25, billStartDay: 1, billEndDay: 25, billed: 0
         })),
+        savingsPlans: [],
         wallets: [
           { id: 'w_naver', kind: 'point', name: '네이버포인트', balance: 400000, expiry: '', history: [] },
           { id: 'w_kakao', kind: 'point', name: '카카오페이포인트', balance: 20000, expiry: '', history: [] },
@@ -218,6 +219,7 @@
           customExpenseCats: Array.isArray(parsed.customExpenseCats) ? parsed.customExpenseCats : [],
           customIncomeCats: Array.isArray(parsed.customIncomeCats) ? parsed.customIncomeCats : [],
           customCards: Array.isArray(parsed.customCards) ? parsed.customCards : [],
+          savingsPlans: Array.isArray(parsed.savingsPlans) ? parsed.savingsPlans : [],
           schemaVersion: SCHEMA_VERSION
         };
       } catch {
@@ -233,6 +235,7 @@
     let showAllAccounts = { general: false, term: false };
     let walletSubTab = 'point';
     let showAllWallets = { point: false, voucher: false };
+    let showSavingsScheduleModal = false;
 
     let draft = {
       type: 'expense', amount: '', category: '식비', method: 'card',
@@ -1041,6 +1044,8 @@
           </div>
         </div>
 
+        ${renderSavingsScheduleCard(termList)}
+
         <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div>
@@ -1066,6 +1071,247 @@
           `).join('')}
         </div>
       `;
+    }
+
+    function getSavingsPlans() {
+      return Array.isArray(state.savingsPlans) ? state.savingsPlans : [];
+    }
+
+    function renderSavingsScheduleCard(termAccounts = []) {
+      const plans = getSavingsPlans();
+      const todayParts = localDateParts();
+      const todayDay = Number(todayParts.day);
+      const todayPlans = plans.filter(p => Number(p.payDay) === todayDay);
+      const todaySum = todayPlans.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+      const monthSum = plans.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+
+      // Upcoming within 7 days (wrapping month end)
+      const upcoming = plans
+        .map(p => {
+          const d = Number(p.payDay) || 1;
+          const diff = d >= todayDay ? d - todayDay : (30 - todayDay) + d;
+          return { ...p, diff };
+        })
+        .filter(p => p.diff > 0 && p.diff <= 7)
+        .sort((a, b) => a.diff - b.diff);
+
+      return `
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div>
+              <div class="muted">적금 납부일정 · 만기 (금융비서 연동)</div>
+              <div style="font-size:20px;font-weight:800;color:var(--ok)" class="num">오늘 낼 돈 ${fmt(todaySum)}원</div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-sm" onclick="openSavingsCalendarModal()">납부 달력</button>
+              <button class="btn btn-sm btn-gold" onclick="openSavingsPlanModal()">+ 적금 추가</button>
+            </div>
+          </div>
+          <div class="muted" style="margin-top:4px">
+            등록 적금 ${plans.length}건 · 월 납부 예정 ${fmt(monthSum)}원 · 예·적금 계좌 ${termAccounts.length}개
+          </div>
+          ${upcoming.length ? `
+            <div style="margin-top:8px">
+              ${upcoming.map(p => `
+                <div class="list-item" style="padding:8px 0">
+                  <div>
+                    <strong>${p.name}</strong> <span class="badge">${p.bank || '은행'}</span>
+                    <div class="muted">D-${p.diff} · 매월 ${p.payDay}일${p.maturity ? ' · 만기 ' + p.maturity : ''}</div>
+                  </div>
+                  <div style="text-align:right">
+                    <strong class="num">${fmt(p.amount)}원</strong>
+                    <div style="margin-top:4px;display:flex;gap:4px;justify-content:flex-end">
+                      <button class="btn btn-sm btn-gold" onclick="paySavingsPlan('${p.id}')">납부</button>
+                      <button class="btn btn-sm" onclick="openSavingsPlanModal('${p.id}')">수정</button>
+                      <button class="btn btn-sm btn-danger" onclick="delSavingsPlan('${p.id}')">삭제</button>
+                    </div>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `
+            ${plans.length ? plans.slice(0, 3).map(p => `
+              <div class="list-item" style="padding:8px 0">
+                <div>
+                  <strong>${p.name}</strong> <span class="badge">${p.bank || '은행'}</span>
+                  <div class="muted">매월 ${p.payDay}일${p.maturity ? ' · 만기 ' + p.maturity : ''}</div>
+                </div>
+                <div style="text-align:right">
+                  <strong class="num">${fmt(p.amount)}원</strong>
+                  <div style="margin-top:4px;display:flex;gap:4px;justify-content:flex-end">
+                    <button class="btn btn-sm" onclick="openSavingsPlanModal('${p.id}')">수정</button>
+                    <button class="btn btn-sm btn-danger" onclick="delSavingsPlan('${p.id}')">삭제</button>
+                  </div>
+                </div>
+              </div>
+            `).join('') : '<div class="muted" style="margin-top:8px">오늘 납부할 적금이 없어요. (+ 적금 추가 로 등록해 보세요)</div>'}
+          `}
+        </div>
+      `;
+    }
+
+    function openSavingsPlanModal(planId = '') {
+      const existing = planId ? getSavingsPlans().find(p => p.id === planId) : null;
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 10px;color:var(--gold-bright)">${existing ? '적금 일정 수정' : '새 적금 추가'}</h3>
+        <form onsubmit="saveSavingsPlan(event, '${existing ? existing.id : ''}')">
+          <label>은행명</label>
+          <input id="spBank" value="${(existing?.bank || '').replace(/"/g, '&quot;')}" placeholder="예: KB국민은행, 카카오뱅크" required />
+          <label>적금 이름</label>
+          <input id="spName" value="${(existing?.name || '').replace(/"/g, '&quot;')}" placeholder="예: 달리자적금, 별빛적금" required />
+          <div class="row2">
+            <div>
+              <label>월 납입액(원)</label>
+              <input id="spAmount" type="number" inputmode="numeric" value="${existing ? Number(existing.amount || 0) : ''}" placeholder="100000" required />
+            </div>
+            <div>
+              <label>납입일 (매월 1~31일)</label>
+              <input id="spPayDay" type="number" min="1" max="31" inputmode="numeric" value="${existing ? Number(existing.payDay || 25) : 25}" required />
+            </div>
+          </div>
+          <label>만기일 (선택)</label>
+          <input id="spMaturity" type="date" value="${existing?.maturity || ''}" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">저장</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function saveSavingsPlan(e, planId = '') {
+      e.preventDefault();
+      const bank = (document.getElementById('spBank').value || '').trim();
+      const name = (document.getElementById('spName').value || '').trim();
+      const amount = Number(document.getElementById('spAmount').value);
+      const payDay = Math.min(31, Math.max(1, Number(document.getElementById('spPayDay').value) || 25));
+      const maturity = (document.getElementById('spMaturity').value || '').trim();
+      if (!name || !amount || amount <= 0) return alert('적금 이름과 납입액을 입력해 주세요.');
+      state.savingsPlans = getSavingsPlans();
+      if (planId) {
+        const idx = state.savingsPlans.findIndex(p => p.id === planId);
+        if (idx >= 0) state.savingsPlans[idx] = { ...state.savingsPlans[idx], bank, name, amount, payDay, maturity };
+      } else {
+        state.savingsPlans.push({ id: uid(), bank, name, amount, payDay, maturity });
+      }
+      saveState(); closeModal(); render();
+    }
+
+    function delSavingsPlan(planId) {
+      if (!confirm('이 적금 일정을 삭제할까요?')) return;
+      state.savingsPlans = getSavingsPlans().filter(p => p.id !== planId);
+      saveState(); render();
+    }
+
+    function paySavingsPlan(planId) {
+      const plans = getSavingsPlans();
+      const plan = plans.find(p => p.id === planId);
+      if (!plan) return;
+      const amt = Number(plan.amount) || 0;
+      if (amt <= 0) return alert('납입액이 0원보다 커야 해요.');
+      if (!state.accounts.length) return alert('등록된 계좌가 없어요.');
+
+      const termAccounts = state.accounts.filter(a => normalizeAccountType(a.type) === 'term');
+      const generalAccounts = state.accounts.filter(a => normalizeAccountType(a.type) === 'general');
+      const defaultFrom = (generalAccounts[0] || state.accounts[0]).id;
+      const defaultTo = (termAccounts.find(a => plan.bank && a.name.includes(plan.bank.replace(/은행$/, ''))) || termAccounts[0] || state.accounts[Math.min(1, state.accounts.length - 1)]).id;
+
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 6px;color:var(--gold-bright)">적금 납입 (계좌이체 · 통계 제외)</h3>
+        <div class="muted" style="margin-bottom:10px"><strong>${plan.bank ? plan.bank + ' · ' : ''}${plan.name}</strong> (매월 ${plan.payDay}일)</div>
+        <form onsubmit="submitSavingsPay(event, '${plan.id}')">
+          <label>출금 계좌</label>
+          <select id="spPayFrom">
+            ${state.accounts.map(a => `<option value="${a.id}" ${a.id===defaultFrom?'selected':''}>${a.name} (${fmt(a.balance)}원)</option>`).join('')}
+          </select>
+          <label>입금 계좌 (예·적금 계좌)</label>
+          <select id="spPayTo">
+            ${state.accounts.map(a => `<option value="${a.id}" ${a.id===defaultTo?'selected':''}>${a.name} (${fmt(a.balance)}원)</option>`).join('')}
+          </select>
+          <label>납입 금액(원)</label>
+          <input id="spPayAmt" type="number" inputmode="numeric" value="${amt}" required />
+          <label>납입일</label>
+          <input id="spPayDate" type="date" value="${nowISO()}" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">납입 반영</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function submitSavingsPay(e, planId) {
+      e.preventDefault();
+      const plan = getSavingsPlans().find(p => p.id === planId);
+      if (!plan) return;
+      const fromId = document.getElementById('spPayFrom').value;
+      const toId = document.getElementById('spPayTo').value;
+      const amount = Number(document.getElementById('spPayAmt').value);
+      const date = document.getElementById('spPayDate').value || nowISO();
+      if (fromId === toId) return alert('출금 계좌와 입금 계좌를 다르게 선택해 주세요.');
+      if (!amount || amount <= 0) return alert('납입 금액을 입력해 주세요.');
+
+      const fromAcc = state.accounts.find(a => a.id === fromId);
+      const toAcc = state.accounts.find(a => a.id === toId);
+      applyTransferDelta(fromId, toId, amount, 1);
+
+      state.transactions.unshift({
+        id: uid(),
+        type: 'transfer',
+        amount,
+        category: '적금납입',
+        method: 'transfer',
+        fromAccountId: fromId,
+        toAccountId: toId,
+        fromAccountName: fromAcc?.name || '',
+        toAccountName: toAcc?.name || '',
+        date,
+        time: nowTime(),
+        merchant: `적금납입 · ${plan.name}`,
+        memo: plan.bank ? `${plan.bank} 매월 ${plan.payDay}일` : `매월 ${plan.payDay}일`,
+        receiptDataUrl: ''
+      });
+      saveState(); closeModal(); render();
+      alert('적금 납입(계좌이체)을 반영했어요.');
+    }
+
+    function openSavingsCalendarModal() {
+      const plans = getSavingsPlans();
+      const [y, m] = selectedMonth.split('-').map(Number);
+      const lastDay = new Date(y, m, 0).getDate();
+      const byDay = {};
+      plans.forEach(p => {
+        const d = Math.min(lastDay, Math.max(1, Number(p.payDay) || 1));
+        byDay[d] = (byDay[d] || 0) + (Number(p.amount) || 0);
+      });
+      const monthTotal = Object.values(byDay).reduce((s, v) => s + v, 0);
+
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 6px;color:var(--gold-bright)">${y}년 ${m}월 적금 납부 달력</h3>
+        <div class="muted" style="margin-bottom:10px">이번 달 적금 예정 합계: <strong class="num" style="color:var(--gold-bright)">${fmt(monthTotal)}원</strong></div>
+        <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:4px;text-align:center">
+          ${['일','월','화','수','목','금','토'].map(w => `<div class="muted" style="font-size:11px;padding:4px 0">${w}</div>`).join('')}
+          ${Array.from({ length: lastDay }, (_, i) => i + 1).map(day => {
+            const amt = byDay[day] || 0;
+            const man = amt >= 10000 ? `${Math.round(amt / 10000)}만` : (amt > 0 ? fmt(amt) : '');
+            const dayPlans = plans.filter(p => Math.min(lastDay, Math.max(1, Number(p.payDay) || 1)) === day);
+            const clickAttr = dayPlans.length ? `style="background:var(--bg);border:1px solid var(--gold);border-radius:8px;padding:6px 2px;min-height:48px;cursor:pointer" onclick="paySavingsPlan('${dayPlans[0].id}')"` : `style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 2px;min-height:48px"`;
+            return `
+              <div ${clickAttr}>
+                <div style="font-size:12px;font-weight:700">${day}</div>
+                ${man ? `<div style="font-size:10px;color:var(--gold-bright);margin-top:2px">${man}</div>` : ''}
+              </div>
+            `;
+          }).join('')}
+        </div>
+        <button class="btn" style="width:100%;margin-top:12px" onclick="closeModal()">닫기</button>
+      `;
+      document.getElementById('modalBg').classList.add('open');
     }
 
     function editCard(id) {
