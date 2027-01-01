@@ -162,23 +162,23 @@
   <script>
     const STORAGE_KEY = 'local_ledger_v1';
     const SNAP_KEY = 'local_ledger_snapshots_v1';
-    const SCHEMA_VERSION = 4;
+    const SCHEMA_VERSION = 5;
     const CARD_COMPANIES = ['현대카드', '신한카드', '삼성카드', 'KB국민카드', '롯데카드', '하나카드', '우리카드', 'BC카드'];
     const DEFAULT_EXPENSE_CATS = ['식비', '식자재', '간식', '카페', '교통', '생활', '쇼핑', '의료', '구독', '담배', '기타'];
     const DEFAULT_INCOME_CATS = ['급여', '부업', '용돈', '환급', '기타'];
 
     function localDateParts(d = new Date()) {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return { y, m, day, hh, mm };
-}
-const nowISO = () => { const p = localDateParts(); return `${p.y}-${p.m}-${p.day}`; };
-const nowTime = () => { const p = localDateParts(); return `${p.hh}:${p.mm}`; };
-const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`; };
-
+      return {
+        y: d.getFullYear(),
+        m: String(d.getMonth() + 1).padStart(2, '0'),
+        day: String(d.getDate()).padStart(2, '0'),
+        hh: String(d.getHours()).padStart(2, '0'),
+        mm: String(d.getMinutes()).padStart(2, '0')
+      };
+    }
+    const nowISO = () => { const p = localDateParts(); return `${p.y}-${p.m}-${p.day}`; };
+    const nowTime = () => { const p = localDateParts(); return `${p.hh}:${p.mm}`; };
+    const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`; };
     const uid = () => 'id_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
     const fmt = (n) => Number(n || 0).toLocaleString('ko-KR');
 
@@ -190,8 +190,8 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
         customCards: [],
         transactions: [],
         accounts: [
-          { id: 'acc_shinhan', name: '신한은행', balance: 0 },
-          { id: 'acc_hana', name: '하나은행', balance: 0 }
+          { id: 'acc_shinhan', name: '신한은행', type: 'general', balance: 0, note: '' },
+          { id: 'acc_hana', name: '하나은행', type: 'general', balance: 0, note: '' }
         ],
         cards: CARD_COMPANIES.slice(0, 3).map((name, i) => ({
           id: 'card_' + i, name, payDay: 25, billed: 0
@@ -229,6 +229,7 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
     let activeTab = 'input';
     let selectedMonth = currentMonth();
     let editingTxId = null;
+    let accountSubTab = 'general';
 
     let draft = {
       type: 'expense', amount: '', category: '식비', method: 'card',
@@ -325,7 +326,9 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
         const snaps = loadSnapshots().filter(s => Date.now() - s.ts < 7 * 86400000);
         snaps.unshift({ id: uid(), ts: Date.now(), reason, data: JSON.parse(JSON.stringify(state)) });
         localStorage.setItem(SNAP_KEY, JSON.stringify(snaps.slice(0, 10)));
-      } catch {}
+      } catch {
+        // Ignore snapshot quota error so main save isn't blocked
+      }
     }
 
     function loadSnapshots() {
@@ -638,7 +641,7 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
         ...draft,
         type: t.type, amount: String(t.amount), category: t.category,
         method: t.method || 'card', cardName: t.cardName || '현대카드',
-        walletId: t.walletId || '', accountId: t.accountId || 'acc_shinhan',
+        walletId: t.walletId || '', accountId: t.accountId || 'acc_main',
         date: t.date, time: t.time || nowTime(),
         merchant: t.merchant || '', memo: t.memo || '',
         receiptDataUrl: t.receiptDataUrl || '',
@@ -711,6 +714,7 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
         </div>
       `;
     }
+
 
     function applyTransferDelta(fromId, toId, amount, sign = 1) {
       const fromAcc = state.accounts.find(a => a.id === fromId);
@@ -788,6 +792,7 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
       alert('계좌 잔액을 반영했어요.');
     }
 
+
     function getCardCompanies() {
       const extra = Array.isArray(state.customCards) ? state.customCards : [];
       return [...CARD_COMPANIES, ...extra].filter((v, i, a) => a.indexOf(v) === i);
@@ -823,28 +828,74 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
       `;
     }
 
+    const ACC_TYPE_LABELS = {
+      general: '일반 계좌',
+      term: '예·적금',
+      savings: '예·적금',
+      deposit: '예·적금'
+    };
+
+    function normalizeAccountType(t) {
+      return (t === 'term' || t === 'savings' || t === 'deposit') ? 'term' : 'general';
+    }
+
     function renderAccounts(app) {
-      const accSum = state.accounts.reduce((s, a) => s + (a.balance || 0), 0);
+      const normalized = state.accounts.map(a => ({ ...a, type: normalizeAccountType(a.type) }));
+      const generalList = normalized.filter(a => a.type === 'general');
+      const termList = normalized.filter(a => a.type === 'term');
+
+      const generalSum = generalList.reduce((s, a) => s + (a.balance || 0), 0);
+      const termSum = termList.reduce((s, a) => s + (a.balance || 0), 0);
+      const accSum = generalSum + termSum;
       const cardSum = state.cards.reduce((s, c) => s + (c.billed || 0), 0);
+
+      if (accountSubTab !== 'general' && accountSubTab !== 'term') {
+        accountSubTab = 'general';
+      }
+      const currentList = accountSubTab === 'term' ? termList : generalList;
+
       app.innerHTML = `
         <div class="card">
-          <div class="muted">보유 계좌 합계</div>
+          <div class="muted">전체 계좌 합계</div>
           <div style="font-size:24px;font-weight:800;color:var(--gold-bright)" class="num">${fmt(accSum)}원</div>
-          ${state.accounts.map(a => `
-            <div class="list-item">
-              <div><strong>${a.name}</strong></div>
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-                <strong class="num">${fmt(a.balance)}원</strong>
-                <button class="btn btn-sm" onclick="editAcc('${a.id}')">수정</button>
-                <button class="btn btn-sm btn-danger" onclick="delAcc('${a.id}')">삭제</button>
-              </div>
+          <div class="row2" style="margin-top:10px;text-align:center">
+            <div style="background:var(--bg);padding:8px;border-radius:10px;border:1px solid var(--line)">
+              <div class="muted">일반 계좌</div>
+              <strong class="num">${fmt(generalSum)}</strong>
             </div>
-          `).join('')}
+            <div style="background:var(--bg);padding:8px;border-radius:10px;border:1px solid var(--line)">
+              <div class="muted">예·적금</div>
+              <strong class="num">${fmt(termSum)}</strong>
+            </div>
+          </div>
+
+          <div class="seg" style="grid-template-columns:repeat(2,1fr);margin-top:12px">
+            <button type="button" class="${accountSubTab==='general'?'active':''}" onclick="accountSubTab='general';render()">일반 계좌 (${generalList.length})</button>
+            <button type="button" class="${accountSubTab==='term'?'active':''}" onclick="accountSubTab='term';render()">예·적금 (${termList.length})</button>
+          </div>
+
+          <div style="margin-top:8px">
+            ${currentList.length ? currentList.map(a => `
+              <div class="list-item">
+                <div>
+                  <div><strong>${a.name}</strong> <span class="badge">${ACC_TYPE_LABELS[a.type]}</span></div>
+                  ${a.note ? `<div class="muted">${a.note}</div>` : ''}
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                  <strong class="num">${fmt(a.balance)}원</strong>
+                  <button class="btn btn-sm" onclick="editAcc('${a.id}')">수정</button>
+                  <button class="btn btn-sm btn-danger" onclick="delAcc('${a.id}')">삭제</button>
+                </div>
+              </div>
+            `).join('') : `<div class="muted" style="padding:14px 0;text-align:center">등록된 ${ACC_TYPE_LABELS[accountSubTab]}가 없어요.</div>`}
+          </div>
+
           <div class="row2" style="margin-top:8px">
             <button class="btn btn-gold" onclick="openTransferModal()">계좌이체</button>
-            <button class="btn" onclick="addAcc()">+ 계좌 추가</button>
+            <button class="btn" onclick="openAddAccModal('${accountSubTab}')">+ ${ACC_TYPE_LABELS[accountSubTab]} 추가</button>
           </div>
         </div>
+
         <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div>
@@ -866,26 +917,68 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
       `;
     }
 
+    function openAddAccModal(presetType = 'general') {
+      const normalizedPreset = normalizeAccountType(presetType);
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 10px;color:var(--gold-bright)">계좌 추가</h3>
+        <form onsubmit="saveNewAcc(event)">
+          <label>계좌 구분</label>
+          <select id="accNewType">
+            <option value="general" ${normalizedPreset==='general'?'selected':''}>일반 계좌</option>
+            <option value="term" ${normalizedPreset==='term'?'selected':''}>예·적금</option>
+          </select>
+          <label>계좌 이름 / 별칭</label>
+          <input id="accNewName" placeholder="예: 신한 입출금, 청년도약적금" required />
+          <label>현재 잔액(원)</label>
+          <input id="accNewBalance" type="number" inputmode="numeric" value="0" required />
+          <label>메모 / 만기·금리(선택)</label>
+          <input id="accNewNote" placeholder="예: 만기 2027-12-01 · 연 4.2%" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">추가</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function saveNewAcc(e) {
+      e.preventDefault();
+      const type = normalizeAccountType(document.getElementById('accNewType').value);
+      const name = (document.getElementById('accNewName').value || '').trim();
+      const balance = Number(document.getElementById('accNewBalance').value);
+      const note = (document.getElementById('accNewNote').value || '').trim();
+      if (!name) return alert('계좌 이름을 입력해 주세요.');
+      if (Number.isNaN(balance)) return alert('올바른 잔액을 입력해 주세요.');
+      state.accounts.push({ id: uid(), name, type, balance, note });
+      accountSubTab = type;
+      saveState(); closeModal(); render();
+    }
+
     function addAcc() {
-      const name = prompt('계좌 이름/별칭 (예: 카카오뱅크, 토스뱅크)');
-      if (!name) return;
-      const balance = Number(prompt('현재 잔액(원)', '0') || 0);
-      if (Number.isNaN(balance)) return;
-      state.accounts.push({ id: uid(), name: name.trim(), balance });
-      saveState(); render();
+      openAddAccModal(accountSubTab);
     }
 
     function editAcc(id) {
       const a = state.accounts.find(x => x.id === id);
       if (!a) return;
+      const curType = normalizeAccountType(a.type);
       const box = document.getElementById('modalBox');
       box.innerHTML = `
         <h3 style="margin:0 0 10px;color:var(--gold-bright)">계좌 수정</h3>
         <form onsubmit="saveAccEdit(event, '${a.id}')">
+          <label>계좌 구분</label>
+          <select id="accEditType">
+            <option value="general" ${curType==='general'?'selected':''}>일반 계좌</option>
+            <option value="term" ${curType==='term'?'selected':''}>예·적금</option>
+          </select>
           <label>계좌 이름</label>
-          <input id="accEditName" value="${a.name.replace(/"/g, '&quot;')}" required />
+          <input id="accEditName" value="${(a.name || '').replace(/"/g, '&quot;')}" required />
           <label>현재 잔액(원)</label>
           <input id="accEditBalance" type="number" inputmode="numeric" value="${Number(a.balance || 0)}" required />
+          <label>메모 / 만기·금리(선택)</label>
+          <input id="accEditNote" value="${(a.note || '').replace(/"/g, '&quot;')}" placeholder="예: 만기 2027-12-01 · 연 4.2%" />
           <div class="row2" style="margin-top:14px">
             <button type="button" class="btn" onclick="closeModal()">취소</button>
             <button type="submit" class="btn btn-gold">저장</button>
@@ -899,12 +992,17 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
       e.preventDefault();
       const a = state.accounts.find(x => x.id === id);
       if (!a) return;
+      const type = normalizeAccountType(document.getElementById('accEditType').value);
       const name = (document.getElementById('accEditName').value || '').trim();
       const balance = Number(document.getElementById('accEditBalance').value);
+      const note = (document.getElementById('accEditNote').value || '').trim();
       if (!name) return alert('계좌 이름을 입력해 주세요.');
       if (Number.isNaN(balance)) return alert('올바른 잔액을 입력해 주세요.');
+      a.type = type;
       a.name = name;
       a.balance = balance;
+      a.note = note;
+      accountSubTab = type;
       if (draft.accountId === id) draft.accountId = a.id;
       saveState(); closeModal(); render();
     }
@@ -1038,7 +1136,6 @@ const currentMonth = () => { const p = localDateParts(); return `${p.y}-${p.m}`;
             ...data,
             customExpenseCats: Array.isArray(data.customExpenseCats) ? data.customExpenseCats : [],
             customIncomeCats: Array.isArray(data.customIncomeCats) ? data.customIncomeCats : [],
-            customCards: Array.isArray(data.customCards) ? data.customCards : [],
             schemaVersion: SCHEMA_VERSION
           };
         } else {
