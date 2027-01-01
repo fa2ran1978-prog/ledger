@@ -162,7 +162,7 @@
   <script>
     const STORAGE_KEY = 'local_ledger_v1';
     const SNAP_KEY = 'local_ledger_snapshots_v1';
-    const SCHEMA_VERSION = 8;
+    const SCHEMA_VERSION = 9;
     const CARD_COMPANIES = ['현대카드', '신한카드', '삼성카드', 'KB국민카드', '롯데카드', '하나카드', '우리카드', 'BC카드'];
     const DEFAULT_EXPENSE_CATS = ['식비', '식자재', '간식', '카페', '교통', '생활', '쇼핑', '의료', '구독', '담배', '기타'];
     const DEFAULT_INCOME_CATS = ['급여', '부업', '용돈', '환급', '기타'];
@@ -366,6 +366,17 @@
 
       if (tx.type === 'transfer') {
         applyTransferDelta(tx.fromAccountId, tx.toAccountId, amt, sign);
+      } else if (tx.type === 'cashout') {
+        const w = state.wallets.find(x => x.id === tx.walletId);
+        const acc = state.accounts.find(a => a.id === tx.accountId) || state.accounts[0];
+        const spentPts = Number(tx.pointsUsed ?? tx.amount) || 0;
+        if (w) w.balance = Math.max(0, (Number(w.balance) || 0) - spentPts * sign);
+        if (acc) acc.balance = (Number(acc.balance) || 0) + amt * sign;
+      } else if (tx.type === 'wallet_card_pay') {
+        const w = state.wallets.find(x => x.id === tx.walletId);
+        const card = state.cards.find(c => c.name === tx.cardName);
+        if (w) w.balance = Math.max(0, (Number(w.balance) || 0) - amt * sign);
+        if (card) card.billed = Math.max(0, (Number(card.billed) || 0) - amt * sign);
       } else if (tx.type === 'income') {
         const acc = state.accounts.find(a => a.id === tx.accountId) || state.accounts[0];
         if (acc) acc.balance = (Number(acc.balance) || 0) + amt * sign;
@@ -660,7 +671,11 @@
               ? '<span class="badge">통계 제외</span>'
               : (t.type === 'transfer'
                 ? '<span class="badge">이체 · 통계 제외</span>'
-                : `<span class="badge">${t.cardName || t.walletName || t.method}</span>`);
+                : (t.type === 'cashout'
+                  ? `<span class="badge">현금화 · 통계 제외</span>`
+                  : (t.type === 'wallet_card_pay'
+                    ? `<span class="badge">포인트 상환 · 통계 제외</span>`
+                    : `<span class="badge">${t.cardName || t.walletName || t.method}</span>`)));
             const thumb = t.receiptDataUrl
               ? `<img class="receipt-thumb" src="${t.receiptDataUrl}" alt="영수증" onclick="viewReceipt('${t.id}')" />`
               : '';
@@ -1300,7 +1315,11 @@
             </button>
           ` : ''}
 
-          <button class="btn btn-gold" style="width:100%;margin-top:10px" onclick="openAddWalletModal('${walletSubTab}')">+ ${tabLabel} 추가</button>
+          <div class="row2" style="margin-top:10px">
+            <button class="btn" onclick="openCashoutModal()">포인트 현금화</button>
+            <button class="btn" onclick="openWalletCardPayModal()">포인트 카드결제</button>
+          </div>
+          <button class="btn btn-gold" style="width:100%;margin-top:8px" onclick="openAddWalletModal('${walletSubTab}')">+ ${tabLabel} 추가</button>
         </div>
       `;
     }
@@ -1408,6 +1427,155 @@
       if (!confirm('삭제할까요?')) return;
       state.wallets = state.wallets.filter(w => w.id !== id);
       saveState(); render();
+    }
+
+    function openCashoutModal(walletId = '') {
+      const candidates = state.wallets.filter(w => w.kind === 'point' || w.kind === 'voucher');
+      if (!candidates.length) return alert('현금화할 포인트·상품권이 없어요.');
+      const selId = walletId || candidates[0].id;
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 10px;color:var(--gold-bright)">포인트 현금화 (계좌 입금 · 통계 제외)</h3>
+        <form onsubmit="submitCashout(event)">
+          <label>차감할 포인트 / 상품권</label>
+          <select id="coWallet" onchange="syncCashoutPoints()">
+            ${candidates.map(w => `<option value="${w.id}" ${w.id===selId?'selected':''}>${w.name} (${fmt(w.balance)}${w.kind==='voucher'?'원':'P'})</option>`).join('')}
+          </select>
+          <label>입금 계좌</label>
+          <select id="coAcc">
+            ${state.accounts.map(a => `<option value="${a.id}">${a.name} (${fmt(a.balance)}원)</option>`).join('')}
+          </select>
+          <div class="row2">
+            <div>
+              <label>차감 포인트/금액</label>
+              <input id="coPoints" type="number" inputmode="numeric" placeholder="0" required oninput="if(!document.getElementById('coCash').dataset.touched)document.getElementById('coCash').value=this.value" />
+            </div>
+            <div>
+              <label>실제 입금 금액(원)</label>
+              <input id="coCash" type="number" inputmode="numeric" placeholder="0" required oninput="this.dataset.touched='1'" />
+            </div>
+          </div>
+          <label>날짜</label>
+          <input id="coDate" type="date" value="${nowISO()}" />
+          <label>메모(선택)</label>
+          <input id="coMemo" placeholder="예: 수수료 차감 현금화" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">현금화 반영</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function syncCashoutPoints() {
+      const coCash = document.getElementById('coCash');
+      const coPoints = document.getElementById('coPoints');
+      if (coCash && coPoints && !coCash.dataset.touched) {
+        coCash.value = coPoints.value;
+      }
+    }
+
+    function submitCashout(e) {
+      e.preventDefault();
+      const walletId = document.getElementById('coWallet').value;
+      const accId = document.getElementById('coAcc').value;
+      const pointsUsed = Number(document.getElementById('coPoints').value);
+      const cashAmount = Number(document.getElementById('coCash').value);
+      const date = document.getElementById('coDate').value || nowISO();
+      const memo = (document.getElementById('coMemo').value || '').trim();
+      const w = state.wallets.find(x => x.id === walletId);
+      const acc = state.accounts.find(a => a.id === accId) || state.accounts[0];
+      if (!w) return alert('항목을 찾을 수 없어요.');
+      if (!pointsUsed || pointsUsed <= 0 || !cashAmount || cashAmount <= 0) return alert('올바른 금액을 입력해 주세요.');
+      if (pointsUsed > w.balance) return alert(`보유 잔액(${fmt(w.balance)})보다 많이 차감할 수 없어요.`);
+
+      const tx = {
+        id: uid(),
+        type: 'cashout',
+        amount: cashAmount,
+        pointsUsed,
+        category: '포인트 현금화',
+        method: 'cashout',
+        walletId: w.id,
+        walletName: w.name,
+        accountId: acc?.id || '',
+        accountName: acc?.name || '',
+        date,
+        time: nowTime(),
+        merchant: `${w.name} → ${acc?.name || '계좌'} 현금화`,
+        memo,
+        receiptDataUrl: ''
+      };
+      applyTxEffect(tx, 1);
+      state.transactions.unshift(tx);
+      saveState(); closeModal(); render();
+      alert('현금화 내역을 반영했어요. (수입 통계 제외)');
+    }
+
+    function openWalletCardPayModal(walletId = '') {
+      const candidates = state.wallets.filter(w => w.kind === 'point' || w.kind === 'voucher');
+      if (!candidates.length) return alert('결제에 쓸 포인트·상품권이 없어요.');
+      if (!state.cards.length) return alert('등록된 카드가 없어요.');
+      const selId = walletId || candidates[0].id;
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 10px;color:var(--gold-bright)">포인트로 카드대금 결제 (계좌 미차감)</h3>
+        <form onsubmit="submitWalletCardPay(event)">
+          <label>사용할 포인트 / 상품권</label>
+          <select id="wcpWallet">
+            ${candidates.map(w => `<option value="${w.id}" ${w.id===selId?'selected':''}>${w.name} (${fmt(w.balance)}${w.kind==='voucher'?'원':'P'})</option>`).join('')}
+          </select>
+          <label>대상 카드</label>
+          <select id="wcpCard">
+            ${state.cards.map(c => `<option value="${c.name}">${c.name}</option>`).join('')}
+          </select>
+          <label>결제 금액</label>
+          <input id="wcpAmount" type="number" inputmode="numeric" placeholder="0" required />
+          <label>날짜</label>
+          <input id="wcpDate" type="date" value="${nowISO()}" />
+          <label>메모(선택)</label>
+          <input id="wcpMemo" placeholder="예: 포인트 카드대금 납부" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">상환 반영</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function submitWalletCardPay(e) {
+      e.preventDefault();
+      const walletId = document.getElementById('wcpWallet').value;
+      const cardName = document.getElementById('wcpCard').value;
+      const amount = Number(document.getElementById('wcpAmount').value);
+      const date = document.getElementById('wcpDate').value || nowISO();
+      const memo = (document.getElementById('wcpMemo').value || '').trim();
+      const w = state.wallets.find(x => x.id === walletId);
+      if (!w) return alert('항목을 찾을 수 없어요.');
+      if (!amount || amount <= 0) return alert('올바른 금액을 입력해 주세요.');
+      if (amount > w.balance) return alert(`보유 잔액(${fmt(w.balance)})보다 많이 결제할 수 없어요.`);
+
+      const tx = {
+        id: uid(),
+        type: 'wallet_card_pay',
+        amount,
+        category: '카드대금',
+        method: 'wallet_card_pay',
+        walletId: w.id,
+        walletName: w.name,
+        cardName,
+        date,
+        time: nowTime(),
+        merchant: `${w.name} → ${cardName} 대금납부`,
+        memo,
+        receiptDataUrl: ''
+      };
+      applyTxEffect(tx, 1);
+      state.transactions.unshift(tx);
+      saveState(); closeModal(); render();
+      alert('포인트 카드대금 납부를 반영했어요. (계좌 미차감)');
     }
 
     function openSettings() {
