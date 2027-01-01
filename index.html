@@ -162,7 +162,7 @@
   <script>
     const STORAGE_KEY = 'local_ledger_v1';
     const SNAP_KEY = 'local_ledger_snapshots_v1';
-    const SCHEMA_VERSION = 6;
+    const SCHEMA_VERSION = 8;
     const CARD_COMPANIES = ['현대카드', '신한카드', '삼성카드', 'KB국민카드', '롯데카드', '하나카드', '우리카드', 'BC카드'];
     const DEFAULT_EXPENSE_CATS = ['식비', '식자재', '간식', '카페', '교통', '생활', '쇼핑', '의료', '구독', '담배', '기타'];
     const DEFAULT_INCOME_CATS = ['급여', '부업', '용돈', '환급', '기타'];
@@ -231,6 +231,8 @@
     let editingTxId = null;
     let accountSubTab = 'general';
     let showAllAccounts = { general: false, term: false };
+    let walletSubTab = 'point';
+    let showAllWallets = { point: false, voucher: false };
 
     let draft = {
       type: 'expense', amount: '', category: '식비', method: 'card',
@@ -357,6 +359,35 @@
       render();
     }
 
+    function applyTxEffect(tx, sign = 1) {
+      if (!tx) return;
+      const amt = Number(tx.amount) || 0;
+      if (amt <= 0) return;
+
+      if (tx.type === 'transfer') {
+        applyTransferDelta(tx.fromAccountId, tx.toAccountId, amt, sign);
+      } else if (tx.type === 'income') {
+        const acc = state.accounts.find(a => a.id === tx.accountId) || state.accounts[0];
+        if (acc) acc.balance = (Number(acc.balance) || 0) + amt * sign;
+      } else if (tx.type === 'card_payment') {
+        const acc = state.accounts.find(a => a.id === tx.accountId) || state.accounts[0];
+        if (acc) acc.balance = (Number(acc.balance) || 0) - amt * sign;
+        const card = state.cards.find(c => c.name === tx.cardName);
+        if (card) card.billed = Math.max(0, (Number(card.billed) || 0) - amt * sign);
+      } else if (tx.type === 'expense') {
+        if (tx.method === 'cash') {
+          const acc = state.accounts.find(a => a.id === tx.accountId) || state.accounts[0];
+          if (acc) acc.balance = (Number(acc.balance) || 0) - amt * sign;
+        } else if (tx.method === 'card') {
+          const card = state.cards.find(c => c.name === tx.cardName);
+          if (card) card.billed = Math.max(0, (Number(card.billed) || 0) + amt * sign);
+        } else if (tx.method === 'point' || tx.method === 'voucher') {
+          const w = state.wallets.find(x => x.id === tx.walletId);
+          if (w) w.balance = Math.max(0, (Number(w.balance) || 0) - amt * sign);
+        }
+      }
+    }
+
     function submitTx(e) {
       e.preventDefault();
       const amount = Number(draft.amount);
@@ -366,18 +397,37 @@
       if (editingTxId) {
         const idx = state.transactions.findIndex(t => t.id === editingTxId);
         if (idx >= 0) {
-          state.transactions[idx] = {
-            ...state.transactions[idx],
-            type: draft.type, amount,
+          const oldTx = state.transactions[idx];
+          // 1) Revert previous transaction balance effect
+          applyTxEffect(oldTx, -1);
+
+          const isWalletMethod = draft.type === 'expense' && (draft.method === 'point' || draft.method === 'voucher');
+          const selWallet = isWalletMethod ? (state.wallets.find(w => w.id === draft.walletId) || state.wallets[0]) : null;
+          const updatedTx = {
+            ...oldTx,
+            type: draft.type,
+            amount,
             category: draft.type === 'card_payment' ? '카드대금' : draft.category,
-            method: draft.type === 'card_payment' ? 'account' : draft.method,
-            cardName: draft.method === 'card' ? draft.cardName : '',
-            walletId: (draft.method === 'point' || draft.method === 'voucher') ? draft.walletId : '',
-            accountId: draft.accountId, date: draft.date, time: draft.time,
-            merchant: draft.merchant.trim() || (draft.type === 'card_payment' ? `${draft.cardName} 결제` : draft.category),
+            method: draft.type === 'card_payment' ? 'account' : (draft.type === 'income' ? 'account' : (selWallet ? selWallet.kind : draft.method)),
+            cardName: draft.method === 'card' || draft.type === 'card_payment' ? draft.cardName : '',
+            walletId: selWallet ? selWallet.id : '',
+            walletName: selWallet ? selWallet.name : '',
+            accountId: draft.accountId,
+            date: draft.date,
+            time: draft.time,
+            merchant: draft.merchant.trim() || (draft.type === 'card_payment' ? `${draft.cardName} 대금납부` : (selWallet ? selWallet.name : draft.category)),
             memo: draft.memo.trim(),
             receiptDataUrl: receipt
           };
+
+          // 2) Ensure card exists if changed to card
+          if (updatedTx.method === 'card' && updatedTx.cardName && !state.cards.some(c => c.name === updatedTx.cardName)) {
+            state.cards.push({ id: uid(), name: updatedTx.cardName, payDay: 25, billStartDay: 1, billEndDay: 25, billed: 0 });
+          }
+
+          // 3) Apply new transaction balance effect
+          applyTxEffect(updatedTx, 1);
+          state.transactions[idx] = updatedTx;
         }
         editingTxId = null; draft.amount = ''; draft.merchant = ''; draft.memo = ''; draft.receiptDataUrl = '';
         saveState(); setTab('history'); return;
@@ -654,10 +704,8 @@
     function delTx(id) {
       const target = state.transactions.find(t => t.id === id);
       if (!target) return;
-      if (!confirm('이 내역을 삭제할까요?')) return;
-      if (target.type === 'transfer') {
-        applyTransferDelta(target.fromAccountId, target.toAccountId, target.amount, -1);
-      }
+      if (!confirm('이 내역을 삭제할까요? (계좌·카드·포인트 잔액도 함께 되돌려집니다)')) return;
+      applyTxEffect(target, -1);
       state.transactions = state.transactions.filter(t => t.id !== id);
       saveState(); render();
     }
@@ -1173,40 +1221,178 @@
       saveState(); render();
     }
 
+    function getExpiryBadge(expiryStr) {
+      if (!expiryStr) return '';
+      const today = nowISO();
+      const t0 = new Date(today + 'T00:00:00').getTime();
+      const t1 = new Date(expiryStr + 'T00:00:00').getTime();
+      if (Number.isNaN(t1)) return '';
+      const diff = Math.round((t1 - t0) / 86400000);
+      if (diff < 0) return `<span class="badge" style="color:#ff9c9a;border-color:rgba(239,100,97,0.45);background:rgba(239,100,97,0.14)">만료 D+${Math.abs(diff)}</span>`;
+      if (diff === 0) return `<span class="badge" style="color:#ff9c9a;border-color:rgba(239,100,97,0.45);background:rgba(239,100,97,0.14)">오늘 만료</span>`;
+      if (diff <= 7) return `<span class="badge" style="color:var(--warn);border-color:rgba(229,169,60,0.45);background:rgba(229,169,60,0.14)">D-${diff}</span>`;
+      return `<span class="badge">D-${diff}</span>`;
+    }
+
     function renderWallets(app) {
-      const pSum = state.wallets.filter(w => w.kind === 'point').reduce((s, w) => s + (w.balance || 0), 0);
-      const vSum = state.wallets.filter(w => w.kind === 'voucher').reduce((s, w) => s + (w.balance || 0), 0);
+      const pointList = state.wallets
+        .filter(w => w.kind === 'point')
+        .sort((a, b) => (b.balance || 0) - (a.balance || 0));
+      const voucherList = state.wallets
+        .filter(w => w.kind === 'voucher')
+        .sort((a, b) => (b.balance || 0) - (a.balance || 0));
+
+      const pSum = pointList.reduce((s, w) => s + (w.balance || 0), 0);
+      const vSum = voucherList.reduce((s, w) => s + (w.balance || 0), 0);
+
+      if (walletSubTab !== 'point' && walletSubTab !== 'voucher') {
+        walletSubTab = 'point';
+      }
+      const fullList = walletSubTab === 'voucher' ? voucherList : pointList;
+      const isExpanded = !!showAllWallets[walletSubTab];
+      const TOP_LIMIT = 4;
+      const visibleList = isExpanded ? fullList : fullList.slice(0, TOP_LIMIT);
+      const hiddenCount = Math.max(0, fullList.length - TOP_LIMIT);
+      const tabLabel = walletSubTab === 'voucher' ? '상품권' : '포인트';
+      const unit = walletSubTab === 'voucher' ? '원' : 'P';
+
       app.innerHTML = `
-        <div class="card row2" style="text-align:center">
-          <div><div class="muted">포인트 합계</div><strong class="num" style="font-size:20px;color:var(--gold-bright)">${fmt(pSum)}P</strong></div>
-          <div><div class="muted">상품권 합계</div><strong class="num" style="font-size:20px;color:var(--gold-bright)">${fmt(vSum)}원</strong></div>
-        </div>
         <div class="card">
-          ${state.wallets.map(w => `
-            <div class="list-item">
-              <div>
-                <strong>${w.name}</strong> <span class="badge">${w.kind === 'point' ? '포인트' : '상품권'}</span>
-                ${w.history?.length ? `<div class="muted">최근 갱신: ${w.history[0].at} (${fmt(w.history[0].prev)}→${fmt(w.balance)})</div>` : ''}
-              </div>
-              <div style="text-align:right">
-                <div class="num" style="font-weight:800;color:var(--gold-bright)">${fmt(w.balance)}${w.kind==='point'?'P':'원'}</div>
-                <button class="btn btn-sm" onclick="refreshWallet('${w.id}')">잔액 갱신</button>
-                <button class="btn btn-sm btn-danger" onclick="delWallet('${w.id}')">삭제</button>
-              </div>
+          <div class="row2" style="text-align:center">
+            <div style="background:var(--bg);padding:10px 8px;border-radius:10px;border:1px solid var(--line);cursor:pointer" onclick="walletSubTab='point';showAllWallets.point=true;render()">
+              <div class="muted">포인트 전체보기</div>
+              <strong class="num" style="font-size:20px;color:var(--gold-bright)">${fmt(pSum)}P</strong>
             </div>
-          `).join('')}
-          <button class="btn btn-gold" style="width:100%;margin-top:10px" onclick="addWallet()">+ 포인트 / 상품권 추가</button>
+            <div style="background:var(--bg);padding:10px 8px;border-radius:10px;border:1px solid var(--line);cursor:pointer" onclick="walletSubTab='voucher';showAllWallets.voucher=true;render()">
+              <div class="muted">상품권 전체보기</div>
+              <strong class="num" style="font-size:20px;color:var(--gold-bright)">${fmt(vSum)}원</strong>
+            </div>
+          </div>
+
+          <div class="seg" style="grid-template-columns:repeat(2,1fr);margin-top:12px">
+            <button type="button" class="${walletSubTab==='point'?'active':''}" onclick="walletSubTab='point';render()">포인트 (${pointList.length})</button>
+            <button type="button" class="${walletSubTab==='voucher'?'active':''}" onclick="walletSubTab='voucher';render()">상품권 (${voucherList.length})</button>
+          </div>
+
+          <div style="margin-top:8px">
+            ${visibleList.length ? visibleList.map(w => `
+              <div class="list-item">
+                <div>
+                  <div><strong>${w.name}</strong> <span class="badge">${w.kind === 'point' ? '포인트' : '상품권'}</span> ${getExpiryBadge(w.expiry)}</div>
+                  ${w.expiry ? `<div class="muted">만료일: ${w.expiry}</div>` : `<div class="muted">만료일 미지정</div>`}
+                  ${w.history?.length ? `<div class="muted">최근 갱신: ${w.history[0].at} (${fmt(w.history[0].prev)}→${fmt(w.balance)})</div>` : ''}
+                </div>
+                <div style="text-align:right">
+                  <div class="num" style="font-weight:800;color:var(--gold-bright)">${fmt(w.balance)}${unit}</div>
+                  <div style="margin-top:4px;display:flex;gap:4px;justify-content:flex-end;flex-wrap:wrap">
+                    <button class="btn btn-sm" onclick="editWallet('${w.id}')">수정·만료일</button>
+                    <button class="btn btn-sm" onclick="refreshWallet('${w.id}')">잔액 갱신</button>
+                    <button class="btn btn-sm btn-danger" onclick="delWallet('${w.id}')">삭제</button>
+                  </div>
+                </div>
+              </div>
+            `).join('') : `<div class="muted" style="padding:14px 0;text-align:center">등록된 ${tabLabel}이 없어요.</div>`}
+          </div>
+
+          ${fullList.length > TOP_LIMIT ? `
+            <button type="button" class="btn" style="width:100%;margin-top:6px" onclick="showAllWallets['${walletSubTab}']=!showAllWallets['${walletSubTab}'];render()">
+              ${isExpanded ? '상위 4개만 접기' : `전체 ${tabLabel} 보기 (+${hiddenCount}개 더)`}
+            </button>
+          ` : ''}
+
+          <button class="btn btn-gold" style="width:100%;margin-top:10px" onclick="openAddWalletModal('${walletSubTab}')">+ ${tabLabel} 추가</button>
         </div>
       `;
     }
 
+    function openAddWalletModal(presetKind = 'point') {
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 10px;color:var(--gold-bright)">포인트 · 상품권 추가</h3>
+        <form onsubmit="saveNewWallet(event)">
+          <label>구분</label>
+          <select id="wNewKind">
+            <option value="point" ${presetKind==='point'?'selected':''}>포인트</option>
+            <option value="voucher" ${presetKind==='voucher'?'selected':''}>상품권</option>
+          </select>
+          <label>이름</label>
+          <input id="wNewName" placeholder="예: 네이버포인트, 신세계상품권" required />
+          <label>현재 총액</label>
+          <input id="wNewBalance" type="number" inputmode="numeric" value="0" required />
+          <label>만료일 (선택)</label>
+          <input id="wNewExpiry" type="date" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">추가</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function saveNewWallet(e) {
+      e.preventDefault();
+      const kind = document.getElementById('wNewKind').value === 'voucher' ? 'voucher' : 'point';
+      const name = (document.getElementById('wNewName').value || '').trim();
+      const balance = Number(document.getElementById('wNewBalance').value);
+      const expiry = (document.getElementById('wNewExpiry').value || '').trim();
+      if (!name) return alert('이름을 입력해 주세요.');
+      if (Number.isNaN(balance) || balance < 0) return alert('올바른 금액을 입력해 주세요.');
+      state.wallets.push({ id: uid(), kind, name, balance, expiry, history: [] });
+      walletSubTab = kind;
+      saveState(); closeModal(); render();
+    }
+
     function addWallet() {
-      const kind = confirm('확인: 포인트 / 취소: 상품권') ? 'point' : 'voucher';
-      const name = prompt('이름(예: 컬쳐랜드, 신세계상품권)');
-      if (!name) return;
-      const balance = Number(prompt('현재 총액', '0') || 0);
-      state.wallets.push({ id: uid(), kind, name: name.trim(), balance, expiry: '', history: [] });
-      saveState(); render();
+      openAddWalletModal(walletSubTab);
+    }
+
+    function editWallet(id) {
+      const w = state.wallets.find(x => x.id === id);
+      if (!w) return;
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 10px;color:var(--gold-bright)">${w.name} 수정 · 만료일 설정</h3>
+        <form onsubmit="saveWalletEdit(event, '${w.id}')">
+          <label>구분</label>
+          <select id="wEditKind">
+            <option value="point" ${w.kind==='point'?'selected':''}>포인트</option>
+            <option value="voucher" ${w.kind==='voucher'?'selected':''}>상품권</option>
+          </select>
+          <label>이름</label>
+          <input id="wEditName" value="${(w.name || '').replace(/"/g, '&quot;')}" required />
+          <label>현재 총액</label>
+          <input id="wEditBalance" type="number" inputmode="numeric" value="${Number(w.balance || 0)}" required />
+          <label>만료일 (비워두면 미지정)</label>
+          <input id="wEditExpiry" type="date" value="${w.expiry || ''}" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">저장</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function saveWalletEdit(e, id) {
+      e.preventDefault();
+      const w = state.wallets.find(x => x.id === id);
+      if (!w) return;
+      const kind = document.getElementById('wEditKind').value === 'voucher' ? 'voucher' : 'point';
+      const name = (document.getElementById('wEditName').value || '').trim();
+      const balance = Number(document.getElementById('wEditBalance').value);
+      const expiry = (document.getElementById('wEditExpiry').value || '').trim();
+      if (!name) return alert('이름을 입력해 주세요.');
+      if (Number.isNaN(balance) || balance < 0) return alert('올바른 금액을 입력해 주세요.');
+      if (balance !== w.balance) {
+        w.history = [{ at: nowISO(), prev: w.balance, next: balance }, ...(w.history || [])].slice(0, 10);
+      }
+      w.kind = kind;
+      w.name = name;
+      w.balance = balance;
+      w.expiry = expiry;
+      walletSubTab = kind;
+      saveState(); closeModal(); render();
     }
 
     function refreshWallet(id) {
