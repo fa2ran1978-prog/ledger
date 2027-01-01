@@ -162,7 +162,7 @@
   <script>
     const STORAGE_KEY = 'local_ledger_v1';
     const SNAP_KEY = 'local_ledger_snapshots_v1';
-    const SCHEMA_VERSION = 10;
+    const SCHEMA_VERSION = 11;
     const CARD_COMPANIES = ['현대카드', '신한카드', '삼성카드', 'KB국민카드', '롯데카드', '하나카드', '우리카드', 'BC카드'];
     const DEFAULT_EXPENSE_CATS = ['식비', '식자재', '간식', '카페', '교통', '생활', '쇼핑', '의료', '구독', '담배', '기타'];
     const DEFAULT_INCOME_CATS = ['급여', '부업', '용돈', '환급', '기타'];
@@ -1015,21 +1015,46 @@
             <button type="button" class="${accountSubTab==='general'?'active':''}" onclick="accountSubTab='general';render()">일반 계좌 (${generalList.length})</button>
             <button type="button" class="${accountSubTab==='term'?'active':''}" onclick="accountSubTab='term';render()">예·적금 (${termList.length})</button>
           </div>
+          ${accountSubTab === 'term' ? (() => {
+            const todayDay = Number(localDateParts().day);
+            const todaySum = termList.filter(a => Number(a.payDay) === todayDay).reduce((s, a) => s + (Number(a.monthlyAmount) || 0), 0);
+            const monthSum = termList.reduce((s, a) => s + (Number(a.monthlyAmount) || 0), 0);
+            const scheduledCnt = termList.filter(a => Number(a.payDay) >= 1).length;
+            return `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--bg);border:1px solid var(--line)">
+                <div>
+                  <div class="muted">오늘 납부할 적금 · 월 예정 ${fmt(monthSum)}원 (${scheduledCnt}/${termList.length}건 설정)</div>
+                  <div style="font-size:17px;font-weight:800;color:var(--ok)" class="num">오늘 낼 돈 ${fmt(todaySum)}원</div>
+                </div>
+                <button type="button" class="btn btn-sm btn-gold" onclick="openSavingsCalendarModal()">납부 달력</button>
+              </div>
+            `;
+          })() : ''}
 
           <div style="margin-top:8px">
-            ${visibleList.length ? visibleList.map(a => `
-              <div class="list-item">
-                <div>
-                  <div><strong>${a.name}</strong> <span class="badge">${ACC_TYPE_LABELS[a.type]}</span></div>
+            ${visibleList.length ? visibleList.map(a => {
+              const isTerm = a.type === 'term';
+              const hasPlan = isTerm && Number(a.payDay) >= 1;
+              const planInfo = hasPlan
+                ? `매월 ${a.payDay}일 · 월 ${fmt(a.monthlyAmount || 0)}원${a.maturity ? ' · 만기 ' + a.maturity : ''}`
+                : (isTerm ? '납부일 미설정 (수정 눌러 입력)' : '');
+              return `
+              <div class="list-item" style="align-items:flex-start">
+                <div style="flex:1;min-width:0;padding-right:8px">
+                  <div style="word-break:keep-all"><strong>${a.name}</strong> <span class="badge">${ACC_TYPE_LABELS[a.type]}</span></div>
+                  ${planInfo ? `<div class="muted" style="color:${hasPlan ? 'var(--gold-bright)' : 'var(--muted)'}">${planInfo}</div>` : ''}
                   ${a.note ? `<div class="muted">${a.note}</div>` : ''}
                 </div>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-                  <strong class="num">${fmt(a.balance)}원</strong>
-                  <button class="btn btn-sm" onclick="editAcc('${a.id}')">수정</button>
-                  <button class="btn btn-sm btn-danger" onclick="delAcc('${a.id}')">삭제</button>
+                <div style="text-align:right;flex:0 0 auto">
+                  <div class="num" style="font-weight:800">${fmt(a.balance)}원</div>
+                  <div style="margin-top:4px;display:flex;gap:4px;justify-content:flex-end;flex-wrap:wrap">
+                    ${hasPlan ? `<button class="btn btn-sm btn-gold" onclick="paySavingsAccount('${a.id}')">납부</button>` : ''}
+                    <button class="btn btn-sm" onclick="editAcc('${a.id}')">수정</button>
+                    <button class="btn btn-sm btn-danger" onclick="delAcc('${a.id}')">삭제</button>
+                  </div>
                 </div>
-              </div>
-            `).join('') : `<div class="muted" style="padding:14px 0;text-align:center">등록된 ${ACC_TYPE_LABELS[accountSubTab]}가 없어요.</div>`}
+              </div>`;
+            }).join('') : `<div class="muted" style="padding:14px 0;text-align:center">등록된 ${ACC_TYPE_LABELS[accountSubTab]}가 없어요.</div>`}
           </div>
 
           ${fullList.length > TOP_LIMIT ? `
@@ -1043,8 +1068,6 @@
             <button class="btn" onclick="openAddAccModal('${accountSubTab}')">+ ${ACC_TYPE_LABELS[accountSubTab]} 추가</button>
           </div>
         </div>
-
-        ${renderSavingsScheduleCard(termList)}
 
         <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
@@ -1099,7 +1122,7 @@
         <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div>
-              <div class="muted">적금 납부일정 · 만기 (금융비서 연동)</div>
+              <div class="muted">적금 납부일정 · 만기</div>
               <div style="font-size:20px;font-weight:800;color:var(--ok)" class="num">오늘 낼 돈 ${fmt(todaySum)}원</div>
             </div>
             <div style="display:flex;gap:6px">
@@ -1279,14 +1302,75 @@
       alert('적금 납입(계좌이체)을 반영했어요.');
     }
 
+    function paySavingsAccount(accId) {
+      const acc = state.accounts.find(a => a.id === accId);
+      if (!acc) return;
+      const amt = Number(acc.monthlyAmount) || 0;
+      if (state.accounts.length < 2) return alert('출금할 다른 계좌가 필요해요.');
+      const generalAccounts = state.accounts.filter(a => normalizeAccountType(a.type) === 'general');
+      const defaultFrom = (generalAccounts[0] || state.accounts.find(a => a.id !== acc.id)).id;
+
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 6px;color:var(--gold-bright)">적금 납입 (계좌이체 · 통계 제외)</h3>
+        <div class="muted" style="margin-bottom:10px"><strong>${acc.name}</strong>${acc.payDay ? ` (매월 ${acc.payDay}일)` : ''}</div>
+        <form onsubmit="submitSavingsAccountPay(event, '${acc.id}')">
+          <label>출금 계좌</label>
+          <select id="spaFrom">
+            ${state.accounts.filter(a => a.id !== acc.id).map(a => `<option value="${a.id}" ${a.id===defaultFrom?'selected':''}>${a.name} (${fmt(a.balance)}원)</option>`).join('')}
+          </select>
+          <label>납입 금액(원)</label>
+          <input id="spaAmt" type="number" inputmode="numeric" value="${amt || ''}" placeholder="0" required />
+          <label>납입일</label>
+          <input id="spaDate" type="date" value="${nowISO()}" />
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">납입 반영</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function submitSavingsAccountPay(e, toId) {
+      e.preventDefault();
+      const fromId = document.getElementById('spaFrom').value;
+      const amount = Number(document.getElementById('spaAmt').value);
+      const date = document.getElementById('spaDate').value || nowISO();
+      if (!amount || amount <= 0) return alert('납입 금액을 입력해 주세요.');
+      const fromAcc = state.accounts.find(a => a.id === fromId);
+      const toAcc = state.accounts.find(a => a.id === toId);
+      applyTransferDelta(fromId, toId, amount, 1);
+      state.transactions.unshift({
+        id: uid(),
+        type: 'transfer',
+        amount,
+        category: '적금납입',
+        method: 'transfer',
+        fromAccountId: fromId,
+        toAccountId: toId,
+        fromAccountName: fromAcc?.name || '',
+        toAccountName: toAcc?.name || '',
+        date,
+        time: nowTime(),
+        merchant: `적금납입 · ${toAcc?.name || ''}`,
+        memo: toAcc?.payDay ? `매월 ${toAcc.payDay}일` : '',
+        receiptDataUrl: ''
+      });
+      saveState(); closeModal(); render();
+      alert('적금 납입(계좌이체)을 반영했어요.');
+    }
+
     function openSavingsCalendarModal() {
-      const plans = getSavingsPlans();
+      const plans = state.accounts
+        .filter(a => normalizeAccountType(a.type) === 'term' && Number(a.payDay) >= 1)
+        .map(a => ({ id: a.id, name: a.name, payDay: Number(a.payDay), amount: Number(a.monthlyAmount) || 0 }));
       const [y, m] = selectedMonth.split('-').map(Number);
       const lastDay = new Date(y, m, 0).getDate();
       const byDay = {};
       plans.forEach(p => {
-        const d = Math.min(lastDay, Math.max(1, Number(p.payDay) || 1));
-        byDay[d] = (byDay[d] || 0) + (Number(p.amount) || 0);
+        const d = Math.min(lastDay, Math.max(1, p.payDay));
+        byDay[d] = (byDay[d] || 0) + p.amount;
       });
       const monthTotal = Object.values(byDay).reduce((s, v) => s + v, 0);
 
@@ -1300,7 +1384,7 @@
             const amt = byDay[day] || 0;
             const man = amt >= 10000 ? `${Math.round(amt / 10000)}만` : (amt > 0 ? fmt(amt) : '');
             const dayPlans = plans.filter(p => Math.min(lastDay, Math.max(1, Number(p.payDay) || 1)) === day);
-            const clickAttr = dayPlans.length ? `style="background:var(--bg);border:1px solid var(--gold);border-radius:8px;padding:6px 2px;min-height:48px;cursor:pointer" onclick="paySavingsPlan('${dayPlans[0].id}')"` : `style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 2px;min-height:48px"`;
+            const clickAttr = dayPlans.length ? `style="background:var(--bg);border:1px solid var(--gold);border-radius:8px;padding:6px 2px;min-height:48px;cursor:pointer" onclick="paySavingsAccount('${dayPlans[0].id}')"` : `style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 2px;min-height:48px"`;
             return `
               <div ${clickAttr}>
                 <div style="font-size:12px;font-weight:700">${day}</div>
@@ -1378,8 +1462,20 @@
           <input id="accNewName" placeholder="예: 신한 입출금, 청년도약적금" required />
           <label>현재 잔액(원)</label>
           <input id="accNewBalance" type="number" inputmode="numeric" value="0" required />
-          <label>메모 / 만기·금리(선택)</label>
-          <input id="accNewNote" placeholder="예: 만기 2027-12-01 · 연 4.2%" />
+          <div class="row2">
+            <div>
+              <label>매월 납부일 (예·적금, 1~31)</label>
+              <input id="accNewPayDay" type="number" min="1" max="31" inputmode="numeric" placeholder="예: 25" />
+            </div>
+            <div>
+              <label>월 납입액(원)</label>
+              <input id="accNewMonthlyAmt" type="number" inputmode="numeric" placeholder="예: 200000" />
+            </div>
+          </div>
+          <label>만기일 (선택)</label>
+          <input id="accNewMaturity" type="date" />
+          <label>메모 / 금리(선택)</label>
+          <input id="accNewNote" placeholder="예: 연 4.2%" />
           <div class="row2" style="margin-top:14px">
             <button type="button" class="btn" onclick="closeModal()">취소</button>
             <button type="submit" class="btn btn-gold">추가</button>
@@ -1395,9 +1491,13 @@
       const name = (document.getElementById('accNewName').value || '').trim();
       const balance = Number(document.getElementById('accNewBalance').value);
       const note = (document.getElementById('accNewNote').value || '').trim();
+      const rawPayDay = document.getElementById('accNewPayDay').value;
+      const payDay = rawPayDay ? Math.min(31, Math.max(1, Number(rawPayDay))) : '';
+      const monthlyAmount = Number(document.getElementById('accNewMonthlyAmt').value) || 0;
+      const maturity = (document.getElementById('accNewMaturity').value || '').trim();
       if (!name) return alert('계좌 이름을 입력해 주세요.');
       if (Number.isNaN(balance)) return alert('올바른 잔액을 입력해 주세요.');
-      state.accounts.push({ id: uid(), name, type, balance, note });
+      state.accounts.push({ id: uid(), name, type, balance, note, payDay, monthlyAmount, maturity });
       accountSubTab = type;
       saveState(); closeModal(); render();
     }
@@ -1423,8 +1523,20 @@
           <input id="accEditName" value="${(a.name || '').replace(/"/g, '&quot;')}" required />
           <label>현재 잔액(원)</label>
           <input id="accEditBalance" type="number" inputmode="numeric" value="${Number(a.balance || 0)}" required />
-          <label>메모 / 만기·금리(선택)</label>
-          <input id="accEditNote" value="${(a.note || '').replace(/"/g, '&quot;')}" placeholder="예: 만기 2027-12-01 · 연 4.2%" />
+          <div class="row2">
+            <div>
+              <label>매월 납부일 (예·적금, 1~31)</label>
+              <input id="accEditPayDay" type="number" min="1" max="31" inputmode="numeric" value="${a.payDay || ''}" placeholder="예: 25" />
+            </div>
+            <div>
+              <label>월 납입액(원)</label>
+              <input id="accEditMonthlyAmt" type="number" inputmode="numeric" value="${a.monthlyAmount || ''}" placeholder="예: 200000" />
+            </div>
+          </div>
+          <label>만기일 (선택)</label>
+          <input id="accEditMaturity" type="date" value="${a.maturity || ''}" />
+          <label>메모 / 금리(선택)</label>
+          <input id="accEditNote" value="${(a.note || '').replace(/"/g, '&quot;')}" placeholder="예: 연 4.2%" />
           <div class="row2" style="margin-top:14px">
             <button type="button" class="btn" onclick="closeModal()">취소</button>
             <button type="submit" class="btn btn-gold">저장</button>
@@ -1442,12 +1554,19 @@
       const name = (document.getElementById('accEditName').value || '').trim();
       const balance = Number(document.getElementById('accEditBalance').value);
       const note = (document.getElementById('accEditNote').value || '').trim();
+      const rawPayDay = document.getElementById('accEditPayDay').value;
+      const payDay = rawPayDay ? Math.min(31, Math.max(1, Number(rawPayDay))) : '';
+      const monthlyAmount = Number(document.getElementById('accEditMonthlyAmt').value) || 0;
+      const maturity = (document.getElementById('accEditMaturity').value || '').trim();
       if (!name) return alert('계좌 이름을 입력해 주세요.');
       if (Number.isNaN(balance)) return alert('올바른 잔액을 입력해 주세요.');
       a.type = type;
       a.name = name;
       a.balance = balance;
       a.note = note;
+      a.payDay = payDay;
+      a.monthlyAmount = monthlyAmount;
+      a.maturity = maturity;
       accountSubTab = type;
       if (draft.accountId === id) draft.accountId = a.id;
       saveState(); closeModal(); render();
