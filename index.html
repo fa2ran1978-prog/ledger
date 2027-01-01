@@ -162,7 +162,7 @@
   <script>
     const STORAGE_KEY = 'local_ledger_v1';
     const SNAP_KEY = 'local_ledger_snapshots_v1';
-    const SCHEMA_VERSION = 5;
+    const SCHEMA_VERSION = 6;
     const CARD_COMPANIES = ['현대카드', '신한카드', '삼성카드', 'KB국민카드', '롯데카드', '하나카드', '우리카드', 'BC카드'];
     const DEFAULT_EXPENSE_CATS = ['식비', '식자재', '간식', '카페', '교통', '생활', '쇼핑', '의료', '구독', '담배', '기타'];
     const DEFAULT_INCOME_CATS = ['급여', '부업', '용돈', '환급', '기타'];
@@ -194,7 +194,7 @@
           { id: 'acc_hana', name: '하나은행', type: 'general', balance: 0, note: '' }
         ],
         cards: CARD_COMPANIES.slice(0, 3).map((name, i) => ({
-          id: 'card_' + i, name, payDay: 25, billed: 0
+          id: 'card_' + i, name, payDay: 25, billStartDay: 1, billEndDay: 25, billed: 0
         })),
         wallets: [
           { id: 'w_naver', kind: 'point', name: '네이버포인트', balance: 400000, expiry: '', history: [] },
@@ -230,6 +230,7 @@
     let selectedMonth = currentMonth();
     let editingTxId = null;
     let accountSubTab = 'general';
+    let showAllAccounts = { general: false, term: false };
 
     let draft = {
       type: 'expense', amount: '', category: '식비', method: 'card',
@@ -807,7 +808,7 @@
       if (!all.includes(name)) {
         state.customCards = [...(state.customCards || []), name];
         if (!state.cards.some(c => c.name === name)) {
-          state.cards.push({ id: uid(), name, payDay: 25, billed: 0 });
+          state.cards.push({ id: uid(), name, payDay: 25, billStartDay: 1, billEndDay: 25, billed: 0 });
         }
         saveState();
       }
@@ -839,32 +840,107 @@
       return (t === 'term' || t === 'savings' || t === 'deposit') ? 'term' : 'general';
     }
 
+    function normalizeCard(c) {
+      return {
+        ...c,
+        payDay: Number(c.payDay) >= 1 && Number(c.payDay) <= 31 ? Number(c.payDay) : 25,
+        billStartDay: Number(c.billStartDay) >= 1 && Number(c.billStartDay) <= 31 ? Number(c.billStartDay) : 1,
+        billEndDay: Number(c.billEndDay) >= 1 && Number(c.billEndDay) <= 31 ? Number(c.billEndDay) : 25,
+        billed: Number(c.billed) || 0
+      };
+    }
+
+    function getBillingCycleRange(card, refDateStr = nowISO()) {
+      const c = normalizeCard(card);
+      const [ry, rm, rd] = refDateStr.split('-').map(Number);
+      const startDay = c.billStartDay;
+      const endDay = c.billEndDay;
+
+      function mkDate(y, m, d) {
+        const lastDay = new Date(y, m, 0).getDate();
+        const clamped = Math.min(d, lastDay);
+        return `${y}-${String(m).padStart(2, '0')}-${String(clamped).padStart(2, '0')}`;
+      }
+
+      if (startDay <= endDay) {
+        // Same-month cycle: e.g. 1st ~ 25th
+        let y = ry, m = rm;
+        const start = mkDate(y, m, startDay);
+        const end = mkDate(y, m, endDay);
+        return { start, end };
+      } else {
+        // Cross-month cycle: e.g. prev month 15th ~ this month 14th
+        let sy = ry, sm = rm - 1;
+        if (sm < 1) { sm = 12; sy -= 1; }
+        let ey = ry, em = rm;
+        if (rd > endDay) {
+          // If today is past endDay, shift forward to current month startDay ~ next month endDay
+          sy = ry; sm = rm;
+          em = rm + 1; ey = ry;
+          if (em > 12) { em = 1; ey += 1; }
+        }
+        return { start: mkDate(sy, sm, startDay), end: mkDate(ey, em, endDay) };
+      }
+    }
+
+    function calcCardCycleAmount(card) {
+      const c = normalizeCard(card);
+      const { start, end } = getBillingCycleRange(c);
+      const cardTxSum = state.transactions
+        .filter(t => t.type === 'expense' && t.method === 'card' && t.cardName === c.name && t.date >= start && t.date <= end)
+        .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+      const paidSum = state.transactions
+        .filter(t => t.type === 'card_payment' && t.cardName === c.name && t.date >= start && t.date <= end)
+        .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+      return {
+        start,
+        end,
+        spent: cardTxSum,
+        paid: paidSum,
+        expected: Math.max(0, cardTxSum - paidSum)
+      };
+    }
+
     function renderAccounts(app) {
       const normalized = state.accounts.map(a => ({ ...a, type: normalizeAccountType(a.type) }));
-      const generalList = normalized.filter(a => a.type === 'general');
-      const termList = normalized.filter(a => a.type === 'term');
+      const generalList = normalized
+        .filter(a => a.type === 'general')
+        .sort((a, b) => (b.balance || 0) - (a.balance || 0));
+      const termList = normalized
+        .filter(a => a.type === 'term')
+        .sort((a, b) => (b.balance || 0) - (a.balance || 0));
 
       const generalSum = generalList.reduce((s, a) => s + (a.balance || 0), 0);
       const termSum = termList.reduce((s, a) => s + (a.balance || 0), 0);
       const accSum = generalSum + termSum;
-      const cardSum = state.cards.reduce((s, c) => s + (c.billed || 0), 0);
 
       if (accountSubTab !== 'general' && accountSubTab !== 'term') {
         accountSubTab = 'general';
       }
-      const currentList = accountSubTab === 'term' ? termList : generalList;
+      const fullList = accountSubTab === 'term' ? termList : generalList;
+      const isExpanded = !!showAllAccounts[accountSubTab];
+      const TOP_LIMIT = 4;
+      const visibleList = isExpanded ? fullList : fullList.slice(0, TOP_LIMIT);
+      const hiddenCount = Math.max(0, fullList.length - TOP_LIMIT);
+
+      const cardRows = state.cards.map(rawCard => {
+        const c = normalizeCard(rawCard);
+        const cycle = calcCardCycleAmount(c);
+        return { c, cycle };
+      });
+      const cardSum = cardRows.reduce((s, r) => s + r.cycle.expected, 0);
 
       app.innerHTML = `
         <div class="card">
           <div class="muted">전체 계좌 합계</div>
           <div style="font-size:24px;font-weight:800;color:var(--gold-bright)" class="num">${fmt(accSum)}원</div>
           <div class="row2" style="margin-top:10px;text-align:center">
-            <div style="background:var(--bg);padding:8px;border-radius:10px;border:1px solid var(--line)">
-              <div class="muted">일반 계좌</div>
+            <div style="background:var(--bg);padding:8px;border-radius:10px;border:1px solid var(--line);cursor:pointer" onclick="accountSubTab='general';showAllAccounts.general=true;render()">
+              <div class="muted">일반 계좌 전체보기</div>
               <strong class="num">${fmt(generalSum)}</strong>
             </div>
-            <div style="background:var(--bg);padding:8px;border-radius:10px;border:1px solid var(--line)">
-              <div class="muted">예·적금</div>
+            <div style="background:var(--bg);padding:8px;border-radius:10px;border:1px solid var(--line);cursor:pointer" onclick="accountSubTab='term';showAllAccounts.term=true;render()">
+              <div class="muted">예·적금 전체보기</div>
               <strong class="num">${fmt(termSum)}</strong>
             </div>
           </div>
@@ -875,7 +951,7 @@
           </div>
 
           <div style="margin-top:8px">
-            ${currentList.length ? currentList.map(a => `
+            ${visibleList.length ? visibleList.map(a => `
               <div class="list-item">
                 <div>
                   <div><strong>${a.name}</strong> <span class="badge">${ACC_TYPE_LABELS[a.type]}</span></div>
@@ -890,6 +966,12 @@
             `).join('') : `<div class="muted" style="padding:14px 0;text-align:center">등록된 ${ACC_TYPE_LABELS[accountSubTab]}가 없어요.</div>`}
           </div>
 
+          ${fullList.length > TOP_LIMIT ? `
+            <button type="button" class="btn" style="width:100%;margin-top:6px" onclick="showAllAccounts['${accountSubTab}']=!showAllAccounts['${accountSubTab}'];render()">
+              ${isExpanded ? '상위 4개만 접기' : `전체 ${ACC_TYPE_LABELS[accountSubTab]} 보기 (+${hiddenCount}개 더)`}
+            </button>
+          ` : ''}
+
           <div class="row2" style="margin-top:8px">
             <button class="btn btn-gold" onclick="openTransferModal()">계좌이체</button>
             <button class="btn" onclick="openAddAccModal('${accountSubTab}')">+ ${ACC_TYPE_LABELS[accountSubTab]} 추가</button>
@@ -899,22 +981,77 @@
         <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div>
-              <div class="muted">카드 예상 청구 합계</div>
+              <div class="muted">카드 예상 청구 합계 (설정 기간 기준)</div>
               <div style="font-size:22px;font-weight:800;color:var(--danger)" class="num">${fmt(cardSum)}원</div>
             </div>
             <button class="btn btn-sm" onclick="addCustomCard('cardName')">+ 카드 추가</button>
           </div>
-          ${state.cards.map(c => `
+          ${cardRows.map(({ c, cycle }) => `
             <div class="list-item">
-              <div><strong>${c.name}</strong> <span class="muted">결제일 ${c.payDay}일</span></div>
               <div>
-                <strong class="num">${fmt(c.billed)}원</strong>
-                <button class="btn btn-sm" onclick="payCard('${c.id}')">상환</button>
+                <div><strong>${c.name}</strong> <span class="badge">결제일 ${c.payDay}일</span></div>
+                <div class="muted">청구기간 ${cycle.start.slice(5)} ~ ${cycle.end.slice(5)} (${c.billStartDay}일~${c.billEndDay}일)</div>
+              </div>
+              <div style="text-align:right">
+                <div class="num" style="font-weight:800">${fmt(cycle.expected)}원</div>
+                <div style="margin-top:4px;display:flex;gap:4px;justify-content:flex-end">
+                  <button class="btn btn-sm" onclick="editCard('${c.id}')">설정</button>
+                  <button class="btn btn-sm" onclick="payCard('${c.id}')">상환</button>
+                </div>
               </div>
             </div>
           `).join('')}
         </div>
       `;
+    }
+
+    function editCard(id) {
+      const idx = state.cards.findIndex(x => x.id === id);
+      if (idx < 0) return;
+      const c = normalizeCard(state.cards[idx]);
+      const box = document.getElementById('modalBox');
+      box.innerHTML = `
+        <h3 style="margin:0 0 10px;color:var(--gold-bright)">${c.name} 결제일 · 청구기간 설정</h3>
+        <form onsubmit="saveCardEdit(event, '${c.id}')">
+          <label>결제일 (매월 1~31일)</label>
+          <input id="cardPayDay" type="number" min="1" max="31" inputmode="numeric" value="${c.payDay}" required />
+          <div class="row2">
+            <div>
+              <label>청구 시작일 (1~31일)</label>
+              <input id="cardStartDay" type="number" min="1" max="31" inputmode="numeric" value="${c.billStartDay}" required />
+            </div>
+            <div>
+              <label>청구 종료일 (1~31일)</label>
+              <input id="cardEndDay" type="number" min="1" max="31" inputmode="numeric" value="${c.billEndDay}" required />
+            </div>
+          </div>
+          <div class="muted" style="margin-top:8px">
+            예) 1일~25일 입력 시 이번 달 1일~25일 카드 지출만 합산됩니다.<br />
+            예) 15일~14일 입력 시 전월 15일~당월 14일 지출만 합산됩니다.
+          </div>
+          <div class="row2" style="margin-top:14px">
+            <button type="button" class="btn" onclick="closeModal()">취소</button>
+            <button type="submit" class="btn btn-gold">저장</button>
+          </div>
+        </form>
+      `;
+      document.getElementById('modalBg').classList.add('open');
+    }
+
+    function saveCardEdit(e, id) {
+      e.preventDefault();
+      const idx = state.cards.findIndex(x => x.id === id);
+      if (idx < 0) return;
+      const payDay = Math.min(31, Math.max(1, Number(document.getElementById('cardPayDay').value) || 25));
+      const billStartDay = Math.min(31, Math.max(1, Number(document.getElementById('cardStartDay').value) || 1));
+      const billEndDay = Math.min(31, Math.max(1, Number(document.getElementById('cardEndDay').value) || 25));
+      state.cards[idx] = {
+        ...state.cards[idx],
+        payDay,
+        billStartDay,
+        billEndDay
+      };
+      saveState(); closeModal(); render();
     }
 
     function openAddAccModal(presetType = 'general') {
@@ -1022,7 +1159,8 @@
     function payCard(id) {
       const c = state.cards.find(x => x.id === id);
       if (!c) return;
-      const amt = Number(prompt(`${c.name} 대금 상환 금액(통계 제외)`, String(c.billed || 0)));
+      const cycle = calcCardCycleAmount(c);
+      const amt = Number(prompt(`${c.name} 대금 상환 금액(통계 제외)`, String(cycle.expected || 0)));
       if (!amt || amt <= 0) return;
       const acc = state.accounts[0];
       if (acc) acc.balance -= amt;
